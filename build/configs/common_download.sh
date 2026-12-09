@@ -38,6 +38,11 @@ source ${BOARD_SPECIFIC_SCRIPT}
 source ${BOARD_CONFIG}
 source ${OS_PATH}/.bininfo
 
+## Flash bootparam only when the built config enables BP
+if [ "${CONFIG_USE_BP}" != "y" ]; then
+	BOOTPARAM=""
+fi
+
 USBRULE_PATH=${TOP_PATH}/build/configs/usbrule.sh
 
 ## For manual port selection set any argument to port={port required}, eg. make download port=ttyUSB2 ALL or make download all port=ttyUSB3
