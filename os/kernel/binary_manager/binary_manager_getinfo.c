@@ -327,13 +327,13 @@ int binary_manager_get_inactive_path(int requester_pid, char *bin_name)
 }
 
 /****************************************************************************
- * Name: binary_manager_get_inactive_info_all
+ * Name: binary_manager_get_inactive_reg_info_all
  *
  * Description:
  *	 This function gets info of all registered binaries in inactive(non-running) partition.
  *
  ****************************************************************************/
-void binary_manager_get_inactive_info_all(int requester_pid)
+void binary_manager_get_inactive_reg_info_all(int requester_pid)
 {
 	int ret;
 #ifdef CONFIG_APP_BINARY_SEPARATION

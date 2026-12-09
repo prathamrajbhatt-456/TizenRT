@@ -357,6 +357,7 @@ bool binary_manager_get_slot_bpvalid(uint8_t bp_idx);
 int binary_manager_set_bpdata(binmgr_bpdata_t *bp_data);
 int binary_manager_write_bootparam(binmgr_bpdata_t *bp_data);
 int binary_manager_get_inactive_path(int requester_pid, char *bin_name);
+void binary_manager_get_inactive_reg_info_all(int requester_pid);
 void binary_manager_update_bootparam(int requester_pid, uint8_t type);
 void binary_manager_reset_board(int reboot_reason);
 int binary_manager_update_kernel_binary(void);
