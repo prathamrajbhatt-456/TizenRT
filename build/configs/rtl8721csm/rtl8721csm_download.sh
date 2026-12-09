@@ -69,7 +69,42 @@ function board_download()
 	if [ ! -f ${IMG_TOOL_PATH}/$3 ];then
 		echo "$3 not present"
 	else
-		./amebad_image_tool "download" $1 1 $2 $3
+		echo "[download] Flashing '$3' ($4 bytes) at offset $2 on $1"
+		./amebad_image_tool "download" $1 1 $2 $3 &
+		TOOL_PID=$!
+		START=$(date +%s)
+		LAST=0
+		STALL=0
+		while kill -0 ${TOOL_PID} 2>/dev/null; do
+			sleep 20
+			ELAPSED=$(( $(date +%s) - START ))
+			WB=$(awk '/^wchar:/{print $2}' /proc/${TOOL_PID}/io 2>/dev/null)
+			if [ -n "${WB}" ]; then
+				DELTA=$(( WB - LAST ))
+				if [ "${WB}" -eq "${LAST}" ]; then
+					STALL=$((STALL+1))
+				else
+					STALL=0
+				fi
+				LAST=${WB}
+			else
+				# io stats unavailable, cannot measure progress - skip the stall check
+				DELTA="n/a"
+			fi
+			if [ ${STALL} -ge 3 ]; then
+				echo "[download] ERROR: no serial progress for 60s."
+				echo "           Check: board in DOWNLOAD MODE? correct port? other app holding the tty?"
+				kill ${TOOL_PID} 2>/dev/null
+				sleep 2
+				kill -9 ${TOOL_PID} 2>/dev/null
+				break
+			fi
+			echo "[download] ${ELAPSED}s elapsed, serial bytes=${WB:-n/a} (+${DELTA} in last 20s)"
+		done
+		wait ${TOOL_PID}
+		RC=$?
+		echo "[download] finished '$3', exit code ${RC}"
+		return ${RC}
 	fi
 }
 
