@@ -55,6 +55,10 @@ function pre_download()
 	fi
 	if test -f "${BIN_PATH}/${BOOTPARAM}.bin"; then
 		cp -p ${BIN_PATH}/${BOOTPARAM}.bin ${IMG_TOOL_PATH}/${BOOTPARAM}.bin
+	elif [ "${CONFIG_USE_BP}" == "y" ]; then
+		echo "ERROR: CONFIG_USE_BP=y but ${BOOTPARAM}.bin is missing in ${BIN_PATH}"
+		echo "       Build the bootparam image or use the correct recipe (rtl8721csm-flat_bp)."
+		exit 1
 	fi
 }
 
@@ -86,4 +90,5 @@ function post_download()
 	[ -e "${COMMON_BIN_NAME}" ] && rm ${COMMON_BIN_NAME}
 	[ -e "${CONFIG_ARCH_BOARD}_smartfs.bin" ] && rm ${CONFIG_ARCH_BOARD}_smartfs.bin
 	[ -e "${BOOTPARAM}.bin" ] && rm ${BOOTPARAM}.bin
+	return 0
 }
