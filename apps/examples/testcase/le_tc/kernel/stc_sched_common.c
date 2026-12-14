@@ -39,9 +39,21 @@
  * Private Data
  ****************************************************************************/
 
-/* Live counters, written by the workers.  Cache line isolated; see the
- * comment on struct stc_worker_s.
+#ifdef CONFIG_SMP
+#define STC_COUNTER_CPUS CONFIG_SMP_NCPUS
+#else
+#define STC_COUNTER_CPUS 1
+#endif
+
+/* Each worker publishes cumulative counts. The controller only reads them
+ * while workers are running. Alignment keeps independent writers apart.
  */
+
+struct stc_worker_s {
+	uint32_t count[STC_COUNTER_CPUS];
+	bool setup_failed;
+	bool exited;
+} __attribute__((aligned(STC_CACHELINE)));
 
 static struct stc_worker_s g_worker[STC_MAX_WORKERS];
 
@@ -54,16 +66,16 @@ static uint32_t g_snapshot[STC_MAX_WORKERS];
 
 /* Worker run gate and exit accounting. */
 
-static volatile bool g_run;
-static volatile int g_exited;
+static bool g_run;
 
-/* Parameters handed to the workers.  Written before any worker is created
- * and read only, from the workers, thereafter.
+/* Workload parameters are fixed before any worker is created.
  */
 
 static int g_policy;
-static bool g_pinned;
-static cpu_set_t g_affinity;
+static struct stc_pin_result_s *g_pin_results;
+#ifdef CONFIG_SMP
+static sem_t *g_pin_ready;
+#endif
 static bool g_sample_cpu;
 
 /* Per worker parameters, resolved from the workload before any worker is
@@ -74,14 +86,11 @@ static int g_prio[STC_MAX_WORKERS];
 static cpu_set_t g_mask[STC_MAX_WORKERS];
 static bool g_has_mask[STC_MAX_WORKERS];
 
-/* Mask each worker is expected to stay within.  Separate from g_mask because
- * a scenario may change a worker's affinity mid flight, and samples taken
- * after that must be judged against the new mask.
+/* The controller evaluates each window against the mask in effect for it.
  */
 
-static volatile cpu_set_t g_allowed[STC_MAX_WORKERS];
+static cpu_set_t g_allowed[STC_MAX_WORKERS];
 
-static struct stc_cpuobs_s g_cpuobs[STC_MAX_WORKERS];
 static uint32_t g_cpuobs_violations[STC_MAX_WORKERS];
 static uint32_t g_cpuobs_seen[STC_MAX_WORKERS];
 
@@ -98,6 +107,29 @@ static pid_t g_pid[STC_MAX_WORKERS];
  * Private Functions
  ****************************************************************************/
 
+#ifdef CONFIG_SMP
+static void stc_record_pin(struct stc_pin_result_s *pin, cpu_set_t mask, int cpu)
+{
+	bool acquired = __atomic_load_n(&pin->acquired, __ATOMIC_RELAXED);
+
+	if (CPU_ISSET(cpu, &mask)) {
+		if (!acquired) {
+			__atomic_store_n(&pin->acquired, true, __ATOMIC_RELEASE);
+			if (g_pin_ready) {
+				(void)sem_post(g_pin_ready);
+			}
+		}
+	} else if (acquired) {
+		if (pin->after_target == 0) {
+			pin->first_off_cpu = cpu;
+		}
+		pin->after_target++;
+	} else {
+		pin->before_target++;
+	}
+}
+#endif
+
 /****************************************************************************
  * Name: stc_spin_worker
  *
@@ -105,11 +137,8 @@ static pid_t g_pid[STC_MAX_WORKERS];
  *   Applies its own scheduling policy and affinity, then increments its
  *   private counter until the harness clears the run gate.
  *
- *   The loop contains no blocking call, no system call and no console
- *   output, so the counter measures CPU time granted to this task and
- *   nothing else.  A worker applies its own policy and affinity rather than
- *   having the harness apply them, because doing it from inside the task
- *   cannot race with the task's own start-up.
+ *   Fairness workers spin without system calls. Placement workers sample
+ *   sched_getcpu() on each iteration. Neither prints inside the loop.
  *
  * Input Parameters:
  *   argv[1] - decimal index of this worker's counter slot
@@ -119,7 +148,14 @@ static pid_t g_pid[STC_MAX_WORKERS];
 static int stc_spin_worker(int argc, char *argv[])
 {
 	struct sched_param param;
+	uint32_t counts[STC_COUNTER_CPUS] = { 0 };
+	int cpu = 0;
+	int policy_ret;
+	int affinity_ret = OK;
 	int idx;
+#ifdef CONFIG_SMP
+	struct stc_pin_result_s *pin;
+#endif
 
 	if (argc < 2) {
 		return ERROR;
@@ -133,82 +169,46 @@ static int stc_spin_worker(int argc, char *argv[])
 	/* Apply the requested policy at this worker's priority. */
 
 	param.sched_priority = g_prio[idx];
-	(void)sched_setscheduler(0, g_policy, &param);
+	policy_ret = sched_setscheduler(0, g_policy, &param);
 
 #ifdef CONFIG_SMP
+	pin = g_pin_results ? &g_pin_results[idx] : NULL;
 	if (g_has_mask[idx]) {
 		cpu_set_t mask = g_mask[idx];
-		(void)sched_setaffinity(0, sizeof(cpu_set_t), &mask);
-	}
-#endif
-
-	/* Burn CPU.  volatile on the counter keeps the increment from being
-	 * hoisted out of the loop.
-	 */
-
-	while (g_run) {
-		g_worker[idx].count++;
-
-#ifdef CONFIG_SMP
-		if (g_sample_cpu) {
-			int cpu = sched_getcpu();
-			cpu_set_t allowed = g_allowed[idx];
-
-			if (cpu >= 0) {
-				g_cpuobs[idx].seen_mask |= (1u << cpu);
-
-				/* An allowed mask of zero means the worker was
-				 * never constrained, so any CPU is correct.
-				 */
-
-				if (allowed != 0 &&
-				    ((allowed >> cpu) & 1) == 0) {
-					g_cpuobs[idx].violations++;
-				}
+		affinity_ret = sched_setaffinity(0, sizeof(mask), &mask);
+		if (pin) {
+			/* Read the CPU before readback, blocking or printing can reschedule us. */
+			pin->first_cpu = sched_getcpu();
+			pin->policy_ret = policy_ret;
+			pin->set_ret = affinity_ret;
+			pin->get_ret = sched_getaffinity(0, sizeof(mask), &pin->effective_mask);
+			if (affinity_ret == OK && pin->first_cpu >= 0 && pin->first_cpu < STC_COUNTER_CPUS) {
+				stc_record_pin(pin, mask, pin->first_cpu);
 			}
 		}
+	}
 #endif
+
+	g_worker[idx].setup_failed = policy_ret != OK || affinity_ret != OK;
+	if (!g_worker[idx].setup_failed) {
+		while (__atomic_load_n(&g_run, __ATOMIC_RELAXED)) {
+#ifdef CONFIG_SMP
+			if (g_sample_cpu) {
+				cpu = sched_getcpu();
+				if (cpu < 0 || cpu >= STC_COUNTER_CPUS) {
+					continue;
+				}
+				if (pin) {
+					stc_record_pin(pin, g_mask[idx], cpu);
+				}
+			}
+#endif
+			__atomic_store_n(&g_worker[idx].count[cpu], ++counts[cpu], __ATOMIC_RELAXED);
+		}
 	}
 
-	g_exited++;
+	__atomic_store_n(&g_worker[idx].exited, true, __ATOMIC_RELEASE);
 	return OK;
-}
-
-/****************************************************************************
- * Name: stc_zero_counters
- ****************************************************************************/
-
-static void stc_zero_counters(void)
-{
-	int i;
-
-	for (i = 0; i < STC_MAX_WORKERS; i++) {
-		g_worker[i].count = 0;
-		g_cpuobs[i].seen_mask = 0;
-		g_cpuobs[i].violations = 0;
-	}
-}
-
-/****************************************************************************
- * Name: stc_wait_exit
- *
- * Description:
- *   Waits, bounded, for every worker to leave its loop.  A leaked spinner
- *   would poison every scenario that runs afterwards, so this is checked
- *   rather than assumed.
- *
- ****************************************************************************/
-
-static int stc_wait_exit(int nworkers)
-{
-	int waited = 0;
-
-	while (g_exited < nworkers && waited < STC_TEARDOWN_MS) {
-		usleep(10 * 1000);
-		waited += 10;
-	}
-
-	return (g_exited >= nworkers) ? OK : ERROR;
 }
 
 /****************************************************************************
@@ -274,8 +274,10 @@ int stc_workload_start(const struct stc_workload_s *wl)
 	 */
 
 	g_policy = wl->policy;
-	g_pinned = wl->pinned;
-	g_affinity = wl->affinity;
+	g_pin_results = wl->pin_results;
+#ifdef CONFIG_SMP
+	g_pin_ready = wl->pin_ready;
+#endif
 	g_sample_cpu = wl->sample_cpu;
 
 	top = wl->priority;
@@ -302,13 +304,23 @@ int stc_workload_start(const struct stc_workload_s *wl)
 		}
 	}
 
-	stc_zero_counters();
+	if (g_pin_results) {
+		memset(g_pin_results, 0, wl->nworkers * sizeof(*g_pin_results));
+		for (i = 0; i < wl->nworkers; i++) {
+			g_pin_results[i].policy_ret = -EAGAIN;
+			g_pin_results[i].set_ret = -EAGAIN;
+			g_pin_results[i].get_ret = -EAGAIN;
+			g_pin_results[i].first_cpu = -1;
+			g_pin_results[i].first_off_cpu = -1;
+		}
+	}
+
+	memset(g_worker, 0, sizeof(g_worker));
 	memset(g_snapshot, 0, sizeof(g_snapshot));
 	memset(g_cpuobs_violations, 0, sizeof(g_cpuobs_violations));
 	memset(g_cpuobs_seen, 0, sizeof(g_cpuobs_seen));
 	memset(g_pid, 0, sizeof(g_pid));
-	g_exited = 0;
-	g_run = true;
+	__atomic_store_n(&g_run, true, __ATOMIC_RELEASE);
 
 	/* Lift the harness above the highest priority in the workload.  A
 	 * harness at or below the workload competes with the thing it is
@@ -341,13 +353,13 @@ int stc_workload_start(const struct stc_workload_s *wl)
 		}
 	}
 
-	/* Discard the warm-up.  Zeroing the counters afterwards is a cheaper
-	 * and more reliable way to drop this period than trying to timestamp
-	 * its end.
-	 */
-
 	usleep(STC_WARMUP_MS * 1000);
-	stc_zero_counters();
+	if (g_pin_results) {
+		for (i = 0; i < wl->nworkers; i++) {
+			g_pin_results[i].acquired_in_warmup =
+				__atomic_load_n(&g_pin_results[i].acquired, __ATOMIC_ACQUIRE);
+		}
+	}
 
 	return OK;
 }
@@ -359,20 +371,36 @@ int stc_workload_start(const struct stc_workload_s *wl)
 void stc_workload_sample(int window_ms)
 {
 	int window = (window_ms > 0) ? window_ms : STC_WINDOW_MS;
+	uint32_t before[STC_MAX_WORKERS][STC_COUNTER_CPUS];
+	int slots = g_sample_cpu ? STC_COUNTER_CPUS : 1;
 	int i;
+	int cpu;
 
-	/* Each sample starts from zero, so consecutive samples describe
-	 * distinct intervals rather than accumulating.
-	 */
-
-	stc_zero_counters();
+	for (i = 0; i < STC_MAX_WORKERS; i++) {
+		for (cpu = 0; cpu < slots; cpu++) {
+			before[i][cpu] = __atomic_load_n(&g_worker[i].count[cpu], __ATOMIC_RELAXED);
+		}
+	}
 
 	usleep(window * 1000);
 
 	for (i = 0; i < STC_MAX_WORKERS; i++) {
-		g_snapshot[i] = g_worker[i].count;
-		g_cpuobs_violations[i] = g_cpuobs[i].violations;
-		g_cpuobs_seen[i] = g_cpuobs[i].seen_mask;
+		g_snapshot[i] = 0;
+		g_cpuobs_seen[i] = 0;
+		g_cpuobs_violations[i] = 0;
+		for (cpu = 0; cpu < slots; cpu++) {
+			uint32_t end = __atomic_load_n(&g_worker[i].count[cpu], __ATOMIC_RELAXED);
+			uint32_t delta = end - before[i][cpu];
+
+			g_snapshot[i] += delta;
+			if (g_sample_cpu && delta != 0) {
+				uint32_t bit = 1u << cpu;
+				g_cpuobs_seen[i] |= bit;
+				if (g_allowed[i] && !(g_allowed[i] & bit)) {
+					g_cpuobs_violations[i] += delta;
+				}
+			}
+		}
 	}
 }
 
@@ -383,18 +411,40 @@ void stc_workload_sample(int window_ms)
 int stc_workload_finish(int nworkers)
 {
 	int ret = OK;
+	int waited = 0;
 	int i;
 
-	g_run = false;
-
-	if (stc_wait_exit(nworkers) != OK) {
-		for (i = 0; i < nworkers && i < STC_MAX_WORKERS; i++) {
-			if (g_pid[i] > 0) {
-				(void)task_delete(g_pid[i]);
-			}
+	__atomic_store_n(&g_run, false, __ATOMIC_RELEASE);
+	for (i = 0; i < nworkers && i < STC_MAX_WORKERS; i++) {
+		if (g_pid[i] <= 0) {
+			continue;
 		}
 
-		ret = ERROR;
+		/* Give each worker its own grace period: a single hung worker
+		 * must not burn the budget of the others, which would
+		 * task_delete() them immediately and lose their diagnostics.
+		 * The total teardown bound is nworkers * STC_TEARDOWN_MS.
+		 */
+		waited = 0;
+		while (!__atomic_load_n(&g_worker[i].exited, __ATOMIC_ACQUIRE) &&
+		       waited < STC_TEARDOWN_MS) {
+			usleep(10 * 1000);
+			waited += 10;
+		}
+		if (!__atomic_load_n(&g_worker[i].exited, __ATOMIC_ACQUIRE)) {
+			(void)task_delete(g_pid[i]);
+			/* task_delete() races a worker that exits right here: if
+			 * the worker won the race, its TCB is already gone and
+			 * task_delete() fails with ESRCH even though it published
+			 * its diagnostics and stopped on its own.  Re-read the
+			 * flag: report a timeout only if the worker is still
+			 * running after the delete attempt. */
+			if (!__atomic_load_n(&g_worker[i].exited, __ATOMIC_ACQUIRE)) {
+				ret = -ETIMEDOUT;
+			}
+		} else if (ret == OK && g_worker[i].setup_failed) {
+			ret = ERROR;
+		}
 	}
 
 	if (g_prio_restore) {
@@ -428,7 +478,11 @@ void stc_set_allowed(int idx, cpu_set_t mask)
 		return;
 	}
 
+	/* Keep both mask copies in step: g_allowed drives the window
+	 * oracle, g_mask drives the worker's loop-side pin recording.
+	 * Samples taken after this call are judged against the new mask. */
 	g_allowed[idx] = mask;
+	g_mask[idx] = mask;
 }
 
 /****************************************************************************

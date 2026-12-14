@@ -48,6 +48,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <sys/types.h>
 
 /****************************************************************************
@@ -72,7 +73,7 @@
 
 #define STC_WORKER_STACKSIZE    2048
 
-/* Time, in milliseconds, discarded before the counters are zeroed.  Task
+/* Warm-up time in milliseconds before the measurement window.  Task
  * creation and first touch of the counter pages both land in this period.
  */
 
@@ -90,7 +91,10 @@
 
 #define STC_HARNESS_BOOST       10
 
-/* Upper bound on how long the harness waits for workers to exit. */
+/* Upper bound on how long the harness waits for each worker to exit.
+ * The teardown of a whole workload is bounded by
+ * nworkers * STC_TEARDOWN_MS: each worker gets its own grace period.
+ */
 
 #define STC_TEARDOWN_MS         2000
 
@@ -100,22 +104,20 @@
  * Public Types
  ****************************************************************************/
 
-/* One worker's progress counter, isolated in its own cache line. */
+/* Per-worker self-pinning diagnostics. Results can be read after finish. */
 
-struct stc_worker_s {
-	volatile uint32_t count;
-	uint8_t pad[STC_CACHELINE - sizeof(uint32_t)];
-} __attribute__((aligned(STC_CACHELINE)));
-
-/* Per worker CPU placement observations, gathered when sample_cpu is set.
- * Isolated in its own cache line for the same reason the counters are.
- */
-
-struct stc_cpuobs_s {
-	volatile uint32_t seen_mask;	/* Bit set of CPUs this worker ran on */
-	volatile uint32_t violations;	/* Samples taken outside its mask     */
-	uint8_t pad[STC_CACHELINE - 2 * sizeof(uint32_t)];
-} __attribute__((aligned(STC_CACHELINE)));
+struct stc_pin_result_s {
+	int policy_ret;
+	int set_ret;
+	int get_ret;
+	cpu_set_t effective_mask;
+	int first_cpu;              /* First sample after sched_setaffinity */
+	bool acquired;              /* At least one sample inside the mask */
+	bool acquired_in_warmup;
+	uint32_t before_target;     /* Off-target samples before acquisition */
+	uint32_t after_target;      /* Off-target samples after acquisition */
+	int first_off_cpu;          /* First CPU seen outside after acquisition */
+};
 
 /* Description of the load a scenario wants applied.
  *
@@ -147,6 +149,13 @@ struct stc_workload_s {
 	 */
 
 	bool sample_cpu;
+
+	/* Optional shared output, one entry per worker. Use with fixed masks
+	 * and CPU sampling. The storage must be accessible to the worker tasks.
+	 * The comparison mask is updated in step by stc_set_allowed().
+	 */
+	struct stc_pin_result_s *pin_results;
+	sem_t *pin_ready;  /* Optional notification on each worker's first acquisition */
 };
 
 /****************************************************************************
@@ -160,7 +169,7 @@ struct stc_workload_s {
 int stc_ncpus(void);
 
 /* Populate a workload with safe defaults: no per worker arrays, no CPU
- * sampling, not pinned, and the default measurement window.  Every scenario
+ * sampling, all CPUs allowed, and the default measurement window.  Every scenario
  * must call this before setting any field.
  */
 
@@ -172,7 +181,7 @@ void stc_workload_init(struct stc_workload_s *wl, int nworkers, int priority,
  *
  *   stc_workload_start()   create the workers, discard the warm-up, raise
  *                          the caller above the workload
- *   stc_workload_sample()  zero the counters, run for window_ms, snapshot
+ *   stc_workload_sample()  measure counter deltas over window_ms
  *                          (may be called more than once)
  *   stc_workload_finish()  stop the workers, wait for them, restore the
  *                          caller's priority
@@ -182,6 +191,10 @@ void stc_workload_init(struct stc_workload_s *wl, int nworkers, int priority,
 
 int stc_workload_start(const struct stc_workload_s *wl);
 void stc_workload_sample(int window_ms);
+/* A teardown timeout returns -ETIMEDOUT. Scenarios print per-worker
+ * diagnostics before asserting on the result, so the pin state stays
+ * visible even in that case.
+ */
 int stc_workload_finish(int nworkers);
 
 /* PID of a running worker, for scenarios that act on one mid flight.
@@ -204,12 +217,12 @@ uint32_t stc_cpu_seen_mask(int idx);
 
 /* Apply a workload and record the result.
  *
- * Creates the workers, discards STC_WARMUP_MS, zeroes the counters, applies
+ * Creates the workers, discards STC_WARMUP_MS, applies
  * the load for the window, snapshots the counters, stops the workers and
  * waits for them to exit.  The caller's priority is raised for the duration
  * so that the harness never competes with the workload.
  *
- * Returns OK, or ERROR if a worker could not be created or did not exit.
+ * Returns OK, or ERROR on worker creation, scheduling setup or teardown failure.
  */
 
 int stc_run_workload(const struct stc_workload_s *wl);

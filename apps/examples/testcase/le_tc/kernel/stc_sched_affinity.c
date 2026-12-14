@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <sched.h>
+#include <time.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #include <tinyara/sched.h>
@@ -62,6 +63,10 @@
 
 #define STC_AFF_WINDOW_MS       1500
 
+/* Bound acquisition separately from the placement measurement. */
+
+#define STC_AFF_ACQUIRE_TIMEOUT_SEC  2
+
 /* Minimum samples that must be taken before a zero violation count is
  * treated as evidence rather than as an absence of measurement.
  */
@@ -75,8 +80,7 @@
  * move happens when the scheduler next handles it.  Samples taken in
  * that interval are legitimately still on the old CPU, and counting them
  * as violations would fail a correct implementation.  The settle period
- * is discarded because stc_workload_sample() zeroes the counters before
- * its window begins.
+ * is discarded by taking a fresh counter baseline for the next window.
  */
 
 #define STC_AFF_SETTLE_MS       100
@@ -147,6 +151,29 @@ static pid_t stc_aff_find_idle(void)
 	return g_idle_pid;
 }
 
+/* Each worker posts once, on its first observation inside the requested
+ * mask. Use one deadline for both workers, including interrupted waits.
+ */
+
+static int stc_aff_wait_for_pins(sem_t *ready, int nworkers)
+{
+	struct timespec deadline;
+
+	if (clock_gettime(CLOCK_REALTIME, &deadline) != OK) {
+		return -errno;
+	}
+	deadline.tv_sec += STC_AFF_ACQUIRE_TIMEOUT_SEC;
+
+	while (nworkers > 0) {
+		if (sem_timedwait(ready, &deadline) == OK) {
+			nworkers--;
+		} else if (errno != EINTR) {
+			return -errno;
+		}
+	}
+	return OK;
+}
+
 /****************************************************************************
  * Name: stc_sched_aff01_pinned_stays_put
  *
@@ -160,9 +187,9 @@ static pid_t stc_aff_find_idle(void)
  *                        preempted constantly, so the samples span a large
  *                        number of context switches rather than a single
  *                        placement decision.
- *                        The oracle is absolute: not one sample outside the
- *                        mask, over at least a thousand samples.  A single
- *                        violation means the mask was not honoured.
+ *                        Start the measurement once both workers have reached
+ *                        the target. Check every departure since each worker's
+ *                        first on-target sample, including during setup.
  * @apicovered           :sched_setaffinity, sched_getcpu, task_create
  * @precondition         :CONFIG_SMP_NCPUS greater than one
  * @postcondition        :all workers exited
@@ -172,47 +199,80 @@ static pid_t stc_aff_find_idle(void)
 
 static void stc_sched_aff01_pinned_stays_put(void)
 {
+	static struct stc_pin_result_s pins[2];
+	static sem_t ready;
 	struct stc_workload_s wl;
 	int ncpus = stc_ncpus();
-	int nworkers = 2;
+	int nworkers = sizeof(pins) / sizeof(pins[0]);
 	int target = ncpus - 1;
-	int run_ret;
+	int start_ret;
+	int wait_ret = ERROR;
+	int finish_ret;
+	int sem_ret;
 	int i;
 
+	sem_ret = sem_init(&ready, 0, 0);
+	TC_ASSERT_EQ("aff01_ready_init", sem_ret, OK);
+#ifdef CONFIG_PRIORITY_INHERITANCE
+	/* Workers signal an event to the controller. The semaphore has no owner. */
+	sem_ret = sem_setprotocol(&ready, SEM_PRIO_NONE);
+	TC_ASSERT_EQ_CLEANUP("aff01_ready_protocol", sem_ret, OK, (void)sem_destroy(&ready));
+#endif
 	stc_workload_init(&wl, nworkers, SCHED_PRIORITY_DEFAULT, SCHED_RR);
 	wl.window_ms = STC_AFF_WINDOW_MS;
 	wl.pinned = true;
 	wl.sample_cpu = true;
+	wl.pin_results = pins;
+	wl.pin_ready = &ready;
 	CPU_ZERO(&wl.affinity);
 	CPU_SET(target, &wl.affinity);
 
-	run_ret = stc_run_workload(&wl);
-
-	printf("[SCN-AFF-01] target=CPU%d seen=0x%x,0x%x violations=%u,%u\n",
-	       target, (unsigned int)stc_cpu_seen_mask(0),
-	       (unsigned int)stc_cpu_seen_mask(1),
-	       (unsigned int)stc_cpu_violations(0),
-	       (unsigned int)stc_cpu_violations(1));
-
-	TC_ASSERT_EQ("aff01_workload", run_ret, OK);
-
-	for (i = 0; i < nworkers; i++) {
-		/* A zero violation count only means something if samples were
-		 * actually taken.
-		 */
-
-		TC_ASSERT_GT("aff01_sampled", stc_count(i),
-			     STC_AFF_MIN_SAMPLES);
-
-		TC_ASSERT_EQ("aff01_no_violation", stc_cpu_violations(i), 0);
-
-		/* And it was seen on the CPU it was pinned to, not merely
-		 * never seen anywhere.
-		 */
-
-		TC_ASSERT_EQ("aff01_seen_target", stc_cpu_seen_mask(i),
-			     (uint32_t)(1u << target));
+	start_ret = stc_workload_start(&wl);
+	if (start_ret == OK) {
+		wait_ret = stc_aff_wait_for_pins(&ready, nworkers);
+		if (wait_ret == OK) {
+			stc_workload_sample(wl.window_ms);
+		}
 	}
+	finish_ret = stc_workload_finish(nworkers);
+	sem_ret = sem_destroy(&ready);
+
+	/* Dump diagnostics before any assert: a teardown timeout must not
+	 * suppress the very state the diagnostics exist to explain. */
+	printf("[SCN-AFF-01] target=CPU%d\n", target);
+	for (i = 0; i < nworkers; i++) {
+		printf("[SCN-AFF-01] w%d set=%d first=CPU%d mask=0x%x acq=%d warmup=%d "
+		       "off_b=%u off_a=%u off1=CPU%d win=%u seen=0x%x\n",
+		       i, pins[i].set_ret, pins[i].first_cpu,
+		       (unsigned int)pins[i].effective_mask, pins[i].acquired,
+		       pins[i].acquired_in_warmup,
+		       (unsigned int)pins[i].before_target, (unsigned int)pins[i].after_target,
+		       pins[i].first_off_cpu, (unsigned int)stc_count(i),
+		       (unsigned int)stc_cpu_seen_mask(i));
+	}
+
+	TC_ASSERT("aff01_workers_stopped", finish_ret != -ETIMEDOUT);
+
+	TC_ASSERT_EQ("aff01_workload_start", start_ret, OK);
+	if (wait_ret != OK) {
+		printf("[SCN-AFF-01] acquisition wait returned %d\n", wait_ret);
+	}
+	for (i = 0; i < nworkers; i++) {
+		TC_ASSERT_GEQ("aff01_setup_cpu_sample", pins[i].first_cpu, 0);
+		TC_ASSERT_EQ("aff01_policy_setup", pins[i].policy_ret, OK);
+		TC_ASSERT_EQ("aff01_pin_request", pins[i].set_ret, OK);
+		TC_ASSERT_EQ("aff01_pin_readback", pins[i].get_ret, OK);
+		TC_ASSERT_EQ("aff01_effective_mask", pins[i].effective_mask, wl.affinity);
+		TC_ASSERT("aff01_reached_target", pins[i].acquired);
+		TC_ASSERT_EQ("aff01_left_target", pins[i].after_target, 0);
+	}
+	TC_ASSERT_EQ("aff01_acquisition_wait", wait_ret, OK);
+	for (i = 0; i < nworkers; i++) {
+		TC_ASSERT_GT("aff01_sampled", stc_count(i), STC_AFF_MIN_SAMPLES);
+		TC_ASSERT_EQ("aff01_seen_target", stc_cpu_seen_mask(i), (uint32_t)wl.affinity);
+	}
+	TC_ASSERT_EQ("aff01_workload_finish", finish_ret, OK);
+	TC_ASSERT_EQ("aff01_ready_destroy", sem_ret, OK);
 
 	TC_SUCCESS_RESULT();
 }
